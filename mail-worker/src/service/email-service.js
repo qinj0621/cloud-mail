@@ -739,6 +739,18 @@ const emailService = {
 
 	// 附件已在 Resend 处理器中校验，批量接口为每位收件人构造独立邮件。
 	async sendBatchByResend(resendToken, params) {
+		// Brevo 密钥（xkeysib- 开头）走 Brevo API 逐封发送，返回结构与 Resend 批量接口保持一致。
+		if (resendToken && resendToken.startsWith('xkeysib-')) {
+			const data = [];
+			for (const address of params.receiveEmail) {
+				const result = await this.sendByBrevo(resendToken, { ...params, receiveEmail: [address] });
+				if (result.error) {
+					return result;
+				}
+				data.push({ id: result.data.id });
+			}
+			return { data: { data } };
+		}
 		const resend = new Resend(resendToken);
 		const sendForm = {
 			from: `${params.name} <${params.accountEmail}>`,
@@ -805,6 +817,10 @@ const emailService = {
 	},
 
 	async sendByResend(resendToken, params) {
+		// Brevo 密钥（xkeysib- 开头）走 Brevo Transactional API，复用 Resend Token 设置字段。
+		if (resendToken && resendToken.startsWith('xkeysib-')) {
+			return this.sendByBrevo(resendToken, params);
+		}
 		const resend = new Resend(resendToken);
 
 		const sendForm = {
@@ -832,6 +848,59 @@ const emailService = {
 		}
 
 		return await resend.emails.send(sendForm);
+	},
+
+	// Brevo Transactional API 发送，返回结构与 Resend SDK 保持一致（{ data: { id } } / { error: { message } }）。
+	async sendByBrevo(apiKey, params) {
+		const sendForm = {
+			sender: { name: params.name, email: params.accountEmail },
+			to: params.receiveEmail.map(email => ({ email })),
+			subject: params.subject
+		};
+		if (params.ccEmail && params.ccEmail.length > 0) {
+			sendForm.cc = params.ccEmail.map(email => ({ email }));
+		}
+		if (params.bccEmail && params.bccEmail.length > 0) {
+			sendForm.bcc = params.bccEmail.map(email => ({ email }));
+		}
+		if (params.text) {
+			sendForm.textContent = params.text;
+		}
+		if (params.html) {
+			sendForm.htmlContent = params.html;
+		}
+		const attachments = await this.toResendAttachments(params.attachments);
+		if (attachments.length > 0) {
+			sendForm.attachment = attachments.map(item => ({
+				name: item.filename || 'attachment',
+				content: item.content
+			}));
+		}
+		if (params.sendType === 'reply' && params.messageId) {
+			sendForm.headers = {
+				'in-reply-to': params.messageId,
+				'references': params.messageId
+			};
+		}
+		let response;
+		try {
+			response = await fetch('https://api.brevo.com/v3/smtp/email', {
+				method: 'POST',
+				headers: {
+					'api-key': apiKey,
+					'content-type': 'application/json',
+					'accept': 'application/json'
+				},
+				body: JSON.stringify(sendForm)
+			});
+		} catch (error) {
+			return { error: { message: `Brevo request failed: ${error.message}` } };
+		}
+		const result = await response.json().catch(() => ({}));
+		if (!response.ok) {
+			return { error: { message: result.message || `Brevo send failed (${response.status})` } };
+		}
+		return { data: { id: result.messageId } };
 	},
 
 	async toCloudflareAttachments(attachments) {
